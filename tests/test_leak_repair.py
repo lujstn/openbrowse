@@ -408,3 +408,32 @@ def test_merge_drops_unknown_action_names():
     assert msg.content[0].input["action"] == [
         {"set_field": {"key": "a", "value": "b"}}
     ]
+
+
+def test_reply_nested_under_its_own_tool_name_is_unwrapped():
+    action = [{"navigate": {"url": "https://example.com", "new_tab": False}}]
+    msg = _Msg(
+        [
+            _NamedBlk(
+                "tool_use",
+                {"AgentOutput": {"thinking": "go there", "action": action}},
+                name="AgentOutput",
+            )
+        ]
+    )
+    repair_anthropic_message(msg, output_tool_name="AgentOutput")
+    assert msg.content[0].input == {"thinking": "go there", "action": action}
+
+
+def test_only_a_sole_envelope_with_actions_is_unwrapped():
+    from openbrowse.agent.leak_repair import unwrap_tool_name_envelope
+
+    for untouched in (
+        {"AgentOutput": {"thinking": "no action"}},
+        {"AgentOutput": {"action": [{"a": {}}]}, "thinking": "sibling"},
+        {"AgentOutput": "text"},
+        {"action": [{"a": {}}]},
+    ):
+        before = dict(untouched)
+        assert unwrap_tool_name_envelope(untouched, "AgentOutput") is False
+        assert untouched == before
