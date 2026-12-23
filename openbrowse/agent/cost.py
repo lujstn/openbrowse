@@ -76,8 +76,8 @@ _PRICING: dict[str, ModelPricing] = {
         long_threshold=_OPENAI_LONG_THRESHOLD,
     ),
     "gpt-5.6-sol": ModelPricing(
-        standard=_p(4, 0.4, 5.0, 0, 20),
-        long=_p(8, 0.8, 10.0, 0, 30),
+        standard=_p(5, 0.5, 6.25, 0, 30),
+        long=_p(10, 1, 12.5, 0, 45),
         long_threshold=_OPENAI_LONG_THRESHOLD,
     ),
     "gpt-5.6-terra": ModelPricing(
