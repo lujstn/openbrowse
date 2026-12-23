@@ -256,6 +256,21 @@ def merge_parallel_tool_calls(
     return absorbed
 
 
+def unwrap_tool_name_envelope(tool_input: dict, tool_name: str | None) -> bool:
+    """Lift ``{"<tool name>": {...}}`` up to ``{...}`` when that is the only key.
+    Claude Haiku 5.5 with reasoning off nests its reply this way.
+    Mutates *tool_input* in place; returns True on a repair.
+    """
+    if not tool_name or set(tool_input) != {tool_name}:
+        return False
+    inner = tool_input[tool_name]
+    if not isinstance(inner, dict) or not inner:
+        return False
+    tool_input.clear()
+    tool_input.update(inner)
+    return True
+
+
 def repair_anthropic_message(
     response: object,
     output_tool_name: str | None = None,
@@ -276,6 +291,8 @@ def repair_anthropic_message(
         tool_input = getattr(block, "input", None)
         if not isinstance(tool_input, dict):
             continue
+        if output_tool_name and getattr(block, "name", None) == output_tool_name:
+            unwrap_tool_name_envelope(tool_input, output_tool_name)
         scrub_tag_bleed(tool_input)
         if tool_input.get("action"):
             continue

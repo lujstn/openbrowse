@@ -31,6 +31,19 @@ Given the same real-world extraction task (a careers page with 14 records behind
 
 <sub>[All runs, every model tried, and the task specification](https://openbrowse.co/benchmarks).</sub>
 
+### How runs are scored
+
+The tables on this page are from August 2026 and were run on an earlier version of the task, so they count records rather than score accuracy. The next batch uses the task and scoring below.
+
+The task is [`benchmark.json`](benchmark.json): collect every open role on Marshmallow's careers page into a 21-field schema, with each field named in the prompt by a one-line description. A second variant is identical except that it leaves `visaSponsorship` unnamed (`python -m scripts.benchmark variant --unnamed visaSponsorship`), which shows whether a model fills a field nobody asked it for.
+
+Each run is scored against an answer key captured from the live board just before the batch, and read by hand as well. The key records where each value lives: in a field the page shows, in the page's own data (JSON-LD, meta tags, embedded or loaded data), or only in a role's description.
+
+- **Accuracy** is the share of asked values that the run got right. A value is asked when the prompt names its field and the page shows it as a field or in its data, or the prompt tells the agent to look for that field in the description. Every invented value, duplicate and role that isn't on the page counts against it.
+- **Proactive** is the share of the page's other values that the run got right: visa sponsorship in the second variant, and fields such as pay that a role states only in its description when the prompt doesn't ask the agent to look there.
+
+Every raw run, with its answer key and scores, is kept in [`benchmarks/`](benchmarks).
+
 ## Why OpenBrowse over BU Cloud?
 
 | | BU Cloud | OpenBrowse |
@@ -62,6 +75,8 @@ Here's a snippet of our benchmark run, with `claude-opus-5` taking agentic actio
 
 3. **On a budget?** Use `gpt-5.6-luna { "reasoningEffort": "max" }` with a tightly focused prompt. It might take a while, and it's more prone to hallucinations (especially with broad prompts), but the actual extractions are still great quality.
 
+**Newer models are ready to use, but not benchmarked yet.** That covers Claude Opus 5.6 and 5.5, Sonnet 5.6 and 5.5, Haiku 5.5, Fable 5.2 and 5.1, Mythos 5.2 and 5.1, and every GPT-6 model. Name one as the session's `model` to try it. The recommendations above only cover models we have measured, and a newer model with no `reasoningEffort` set runs at its provider's default.
+
 ### Comparisons
 
 The same real-world extraction task (a careers page with 14 records behind an embedded, cross-origin board, full schema output) run against BU Cloud and against OpenBrowse on a Raspberry Pi 5 (16GB) without concurrency, ordered cheapest to most expensive:
@@ -70,12 +85,12 @@ The same real-world extraction task (a careers page with 14 records behind an em
 | --- | --- | --- | --- | ---: | ---: | ---: | --- |
 | OpenBrowse | **gpt-5.6-luna** | **max** | 36 | 17m 03s | 1.08M | **$0.22** | 14/14 |
 | OpenBrowse | **gpt-5.6-terra** | **none** | 11 | **1m 47s** | **202k** | **$0.24** | 14/14 |
-| OpenBrowse | **gpt-5.6-sol** | **none** | **8** | **2m 03s** | **136k** | **$0.33** | 14/14 |
 | OpenBrowse | **claude-sonnet-5** | **high** | 10 | 4m 02s | **242k** | **$0.40** | 14/14 |
+| OpenBrowse | **gpt-5.6-sol** | **none** | **8** | **2m 03s** | **136k** | **$0.41** | 14/14 |
 | OpenBrowse | **claude-sonnet-5** | **none** | **9** | 5m 18s | **237k** | **$0.51** | 14/14 |
 | OpenBrowse | **gpt-5.6-terra** | **high** | 17 | 5m 05s | **434k** | **$0.66** | 14/14 |
 | BU Cloud | claude-sonnet-5 | high | 10 | 2m 36s | 859k | $0.78 | 14/14<sup>1</sup> |
-| OpenBrowse | gpt-5.6-sol | medium | 16 | 5m 24s | **339k** | $0.90 | 14/14 |
+| OpenBrowse | gpt-5.6-sol | medium | 16 | 5m 24s | **339k** | $1.12 | 14/14 |
 | OpenBrowse | claude-opus-5 | medium | 15 | 3m 56s | **398k** | $1.32 | 14/14 |
 | OpenBrowse | claude-opus-5 | none | 17 | 4m 53s | **480k** | $1.62 | 14/14 |
 
@@ -99,8 +114,8 @@ OpenAI and Anthropic models are generally at their best at the opposite ends of 
 
 <summary>See all supported models</summary>
 
-> - OpenAI: `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`
-> - Anthropic: `claude-mythos-5`, `claude-fable-5`, `claude-opus-5`, `claude-sonnet-5`, `claude-opus-4.8`, `claude-opus-4.8[1m]`, `claude-opus-4.7`, `claude-opus-4.7[1m]`, `claude-opus-4.6`, `claude-opus-4.6[1m]`, `claude-sonnet-4.6`, `claude-sonnet-4.6[1m]`
+> - OpenAI: `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`
+> - Anthropic: `claude-mythos-5.2`, `claude-mythos-5.1`, `claude-mythos-5`, `claude-fable-5.2`, `claude-fable-5.1`, `claude-fable-5`, `claude-opus-5.6`, `claude-opus-5.5`, `claude-opus-5`, `claude-sonnet-5.6`, `claude-sonnet-5.5`, `claude-sonnet-5`, `claude-haiku-5.5`, `claude-opus-4.8`, `claude-opus-4.8[1m]`, `claude-opus-4.7`, `claude-opus-4.7[1m]`, `claude-opus-4.6`, `claude-opus-4.6[1m]`, `claude-sonnet-4.6`, `claude-sonnet-4.6[1m]`
 > - Google: ⚠️ Coming soon
 
 </details>
