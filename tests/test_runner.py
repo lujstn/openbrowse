@@ -314,7 +314,7 @@ def test_build_llm_wire_shapes(monkeypatch):
         assert getattr(llm, "output_config", None) is None
     for model in _ALWAYS_THINKING_CLAUDE:
         _, _, llm = runner._build_llm(model, "default")
-        assert llm.thinking == {"type": "adaptive"}
+        assert llm.thinking == {"type": "adaptive", "display": "summarized"}
         assert getattr(llm, "output_config", None) is None
     _, _, llm = runner._build_llm("claude-sonnet-5", "max")
     assert llm.thinking == {"type": "adaptive", "display": "summarized"}
@@ -2651,3 +2651,18 @@ async def test_the_goal_call_made_before_the_agent_exists_is_counted(monkeypatch
     history = _History()
     llm._usage_sink.attach(history)
     assert [u.completion_tokens for _, u in history.entries] == [20]
+
+
+def test_claude_models_that_always_reason_have_no_thinking_field():
+    from openbrowse.agent import runner
+
+    for model in _ALWAYS_THINKING_CLAUDE:
+        assert runner._wants_thinking_field(model) is False, model
+    for model in ("claude-sonnet-5", "claude-haiku-5-5", "claude-opus-5", "gpt-6.2-sol", "gpt-5.6-terra"):
+        assert runner._wants_thinking_field(model) is True, model
+
+
+def test_corrections_never_ask_for_a_field_some_models_do_not_have():
+    from openbrowse.agent import runner
+
+    assert "thinking" not in runner._MISSING_ACTION_CORRECTION + runner._MISSING_ACTION_FINAL

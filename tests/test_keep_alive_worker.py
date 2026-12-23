@@ -41,6 +41,7 @@ class _FakeAgent:
     call_step_hook: bool = False
 
     def __init__(self, **kwargs) -> None:
+        self.kwargs = kwargs
         self.task = kwargs["task"]
         self.tasks = [kwargs["task"]]
         self.file_system = None
@@ -624,3 +625,20 @@ async def test_a_profile_is_restored_before_the_agent_attaches_and_written_back_
     saved = {c["name"]: c["value"] for c in json.loads(path.read_text())["cookies"]}
     assert saved == {"old": "1", "sid": "signed-in"}
     assert any(s.startswith("Profile loaded in") for s in await _summaries(session["id"]))
+
+
+@pytest.mark.parametrize(("model", "field"), [("claude-opus-5-6", False), ("claude-sonnet-5", True)])
+async def test_the_agent_and_its_prompt_agree_on_the_thinking_field(monkeypatch, model, field):
+    prompts = []
+    monkeypatch.setattr(
+        runner_mod, "_build_llm", lambda *_: ("anthropic", model, SimpleNamespace())
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "_captcha_corrected_system_prompt",
+        lambda *a, **k: (prompts.append(k["use_thinking"]), (None, 0))[1],
+    )
+    session = await crud.create_session(task="Summarise the news", model=model)
+    await runner_mod.run_agent_session(session["id"])
+    assert _FakeAgent.instances[0].kwargs["use_thinking"] is field
+    assert prompts == [field]
