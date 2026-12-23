@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import BaseModel
 
 from openbrowse.agent.runner import (
     _THINKING_BUDGETS,
@@ -2509,3 +2510,144 @@ async def test_a_stalled_fallback_lookup_gives_up_and_is_remembered(monkeypatch)
     assert await runner._allowed_fallbacks(client, "claude-opus-5-6") == ()
     assert await runner._allowed_fallbacks(client, "claude-opus-5-6") == ()
     assert calls == ["claude-opus-5-6"]
+
+
+class _History:
+    def __init__(self):
+        self.entries = []
+
+    def add_usage(self, model, usage):
+        self.entries.append((model, usage))
+
+
+def _counted(llm):
+    from openbrowse.agent.runner import _UsageSink
+
+    history = _History()
+    llm._usage_sink = _UsageSink()
+    llm._usage_sink.attach(history)
+    return history.entries
+
+
+async def test_a_truncated_openai_reply_is_still_counted(monkeypatch):
+    from browser_use.llm.exceptions import ModelOutputTruncatedError
+
+    llm = _responses_llm(monkeypatch, "medium")
+    _patch_client(
+        monkeypatch, llm, _fake_response(status="incomplete", incomplete_reason="max_output_tokens")
+    )
+    counted = _counted(llm)
+    with pytest.raises(ModelOutputTruncatedError):
+        await llm.ainvoke(_messages())
+    assert [(m, u.completion_tokens) for m, u in counted] == [(llm.model, 20)]
+
+
+async def test_a_returned_openai_reply_is_left_for_browser_use_to_count(monkeypatch):
+    llm = _responses_llm(monkeypatch, "medium")
+    _patch_client(monkeypatch, llm, _fake_response())
+    counted = _counted(llm)
+    assert (await llm.ainvoke(_messages())).usage.completion_tokens == 20
+    assert counted == []
+
+
+class _Answer(BaseModel):
+    text: str
+
+
+def _anthropic_reply(text, output_tokens, stop_reason="tool_use", category=None):
+    from anthropic.types import Message
+
+    return Message.model_construct(
+        id="m",
+        type="message",
+        role="assistant",
+        model="claude-opus-5",
+        content=[types.SimpleNamespace(type="tool_use", id="t", name="_Answer", input=text)],
+        stop_reason=stop_reason,
+        stop_details=types.SimpleNamespace(category=category),
+        usage=types.SimpleNamespace(
+            input_tokens=100,
+            output_tokens=output_tokens,
+            cache_read_input_tokens=0,
+            cache_creation_input_tokens=0,
+            cache_creation=None,
+            iterations=None,
+            inference_geo=None,
+            speed=None,
+        ),
+    )
+
+
+def _anthropic_llm(monkeypatch, replies):
+    from browser_use import ChatAnthropic
+
+    from openbrowse.agent import runner
+
+    llm = runner._RepairingChatAnthropic(model="claude-opus-5", api_key="k", max_tokens=8192)
+    queue = list(replies)
+
+    async def next_reply(self, **_):
+        return queue.pop(0)
+
+    async def no_fallbacks(self):
+        return None
+
+    monkeypatch.setattr(ChatAnthropic, "_create_message", next_reply)
+    monkeypatch.setattr(runner._RepairingChatAnthropic, "_stream_message", next_reply)
+    monkeypatch.setattr(runner._RepairingChatAnthropic, "_arm_fallbacks", no_fallbacks)
+    return llm
+
+
+async def test_a_truncated_claude_reply_is_counted_beside_its_retry(monkeypatch):
+    llm = _anthropic_llm(
+        monkeypatch, [_anthropic_reply({}, 8192, "max_tokens"), _anthropic_reply({"text": "whole"}, 30)]
+    )
+    counted = _counted(llm)
+    result = await llm.ainvoke(_messages(), _Answer)
+    assert result.completion.text == "whole" and result.usage.completion_tokens == 30
+    assert [u.completion_tokens for _, u in counted] == [8192]
+
+
+@pytest.mark.parametrize(("category", "usd"), [("cyber", 0.0), ("bio", 0.0005)])
+async def test_a_refused_claude_step_is_counted_at_what_it_was_billed(monkeypatch, category, usd):
+    from browser_use.llm.exceptions import ModelProviderError
+
+    from openbrowse.agent import cost
+
+    llm = _anthropic_llm(monkeypatch, [_anthropic_reply({}, 0, "refusal", category)])
+    counted = _counted(llm)
+    with pytest.raises(ModelProviderError):
+        await llm.ainvoke(_messages())
+    assert [round(cost.usage_cost(m, u), 6) for m, u in counted] == [usd]
+
+
+async def test_overlapping_calls_keep_their_unreturned_replies_apart(monkeypatch):
+    from openbrowse.agent import runner
+
+    history = _History()
+    sink = runner._UsageSink()
+    sink.attach(history)
+    llm = types.SimpleNamespace(model="m", _usage_sink=sink)
+
+    async def call(replies, fails):
+        with runner._counting_unreturned_replies(llm):
+            for r in replies:
+                runner._note_reply(r)
+                await asyncio.sleep(0)
+            if fails:
+                raise TimeoutError
+
+    await asyncio.gather(call([1, 2], False), call([3, 4], True), return_exceptions=True)
+    assert sorted(u for _, u in history.entries) == [1, 3, 4]
+
+
+async def test_the_goal_call_made_before_the_agent_exists_is_counted(monkeypatch):
+    from openbrowse.agent import runner
+
+    llm = _responses_llm(monkeypatch, "medium")
+    _patch_client(monkeypatch, llm, _fake_response())
+    llm._usage_sink = runner._UsageSink()
+    assert await runner._derive_north_star(llm, "Find the price.") == "ok"
+    history = _History()
+    llm._usage_sink.attach(history)
+    assert [u.completion_tokens for _, u in history.entries] == [20]
