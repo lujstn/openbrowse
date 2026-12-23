@@ -1011,8 +1011,9 @@ class _ResponsesChatOpenAI(ChatOpenAI):
         return ChatInvokeUsage(
             prompt_tokens=usage.input_tokens,
             prompt_cached_tokens=getattr(details, "cached_tokens", None),
-            # @nonobvious(forced-by): Responses usage exposes no cache writes.
-            prompt_cache_creation_tokens=None,
+            # @nonobvious(must-hold): a subset of input_tokens, billed above the
+            # input rate, so leaving it out prices those tokens too low.
+            prompt_cache_creation_tokens=getattr(details, "cache_write_tokens", None),
             prompt_image_tokens=None,
             completion_tokens=usage.output_tokens,
             total_tokens=usage.total_tokens,
@@ -1292,6 +1293,9 @@ class _RepairingChatAnthropic(ChatAnthropic):
     into one structured call if the model still splits.
     """
 
+    _raised_calls = 0
+    _base_limits: Any = None
+
     def _get_usage(self, response: Any) -> ChatInvokeUsage | None:
         usage = super()._get_usage(response)
         if usage is None:
@@ -1496,16 +1500,22 @@ class _RepairingChatAnthropic(ChatAnthropic):
                 return await _invoke_with_action_repair(_call, messages, output_format)
             except ModelOutputTruncatedError:
                 logger.info("Output truncated; retrying with streaming + max_tokens=64000")
-                prev_mt, prev_to = self.max_tokens, self.timeout
+                # @nonobvious(must-hold): calls on one model overlap when many pages
+                # are read at once, so only the first raises the limits and only the
+                # last restores them; otherwise a raised limit is saved as the original.
+                if not self._raised_calls:
+                    self._base_limits = (self.max_tokens, self.timeout)
+                self._raised_calls += 1
                 self._force_stream = True
                 self.max_tokens = 64000
                 self.timeout = 600
                 try:
                     return await _call(messages)
                 finally:
-                    self.max_tokens = prev_mt
-                    self.timeout = prev_to
-                    self._force_stream = False
+                    self._raised_calls -= 1
+                    if not self._raised_calls:
+                        self.max_tokens, self.timeout = self._base_limits
+                        self._force_stream = False
         finally:
             if sid:
                 set_activity(sid, "Running actions", spin=True)
@@ -1558,6 +1568,7 @@ _FALLBACK_NEIGHBOURS: dict[str, tuple[str, ...]] = {
 _FALLBACK_BETA = "server-side-fallback-2026-06-01"
 _ALLOWED_FALLBACKS_TTL_S = 6 * 3600
 _ALLOWED_FALLBACKS_RETRY_S = 15 * 60
+_ALLOWED_FALLBACKS_LOOKUP_S = 15
 _ALLOWED_FALLBACKS: dict[str, tuple[float, tuple[str, ...]]] = {}
 
 
@@ -1573,7 +1584,10 @@ async def _allowed_fallbacks(client: Any, model_id: str) -> tuple[str, ...]:
             return allowed
     allowed: tuple[str, ...] = ()
     try:
-        info = await client.beta.models.retrieve(model_id, betas=[_FALLBACK_BETA])
+        info = await asyncio.wait_for(
+            client.beta.models.retrieve(model_id, betas=[_FALLBACK_BETA]),
+            _ALLOWED_FALLBACKS_LOOKUP_S,
+        )
         raw = getattr(info, "allowed_fallback_models", None) or []
         allowed = tuple(
             m if isinstance(m, str) else (cost._field(m, "id") or cost._field(m, "model"))

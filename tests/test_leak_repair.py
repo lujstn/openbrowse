@@ -425,11 +425,17 @@ def test_reply_nested_under_its_own_tool_name_is_unwrapped():
     assert msg.content[0].input == {"thinking": "go there", "action": action}
 
 
-def test_only_a_sole_envelope_with_actions_is_unwrapped():
+def test_any_reply_nested_under_its_tool_name_is_unwrapped():
+    msg = _Msg([_NamedBlk("tool_use", {"PageFields": {"seniority": "Head"}}, name="PageFields")])
+    repair_anthropic_message(msg, output_tool_name="PageFields")
+    assert msg.content[0].input == {"seniority": "Head"}
+
+
+def test_only_a_sole_filled_envelope_is_unwrapped():
     from openbrowse.agent.leak_repair import unwrap_tool_name_envelope
 
     for untouched in (
-        {"AgentOutput": {"thinking": "no action"}},
+        {"AgentOutput": {}},
         {"AgentOutput": {"action": [{"a": {}}]}, "thinking": "sibling"},
         {"AgentOutput": "text"},
         {"action": [{"a": {}}]},

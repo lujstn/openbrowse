@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from openbrowse.agent import cost
 
 
@@ -202,6 +204,30 @@ def test_fallback_cost_skips_the_unbilled_pre_output_decline():
     )
     got = cost.fallback_cost("claude-opus-5-5", message)
     assert round(got, 10) == round((1000 * 5 + 4000 * 0.5 + 100 * 25) / 1_000_000, 10)
+
+
+@pytest.mark.parametrize(("category", "billed"), [("bio", True), ("cyber", False), (None, False)])
+def test_a_pre_output_decline_is_billed_by_its_category(category, billed):
+    message = SimpleNamespace(
+        model="claude-opus-5",
+        content=[
+            {
+                "type": "fallback",
+                "from": {"model": "claude-opus-5-5"},
+                "to": {"model": "claude-opus-5"},
+                "trigger": {"type": "refusal", "category": category},
+            }
+        ],
+        usage=SimpleNamespace(
+            iterations=[
+                _attempt("message", "claude-opus-5-5", 30_000, 0),
+                _attempt("fallback_message", "claude-opus-5", 1000, 100),
+            ]
+        ),
+    )
+    served = (1000 * 5 + 100 * 25) / 1_000_000
+    got = cost.fallback_cost("claude-opus-5-5", message)
+    assert round(got - served, 10) == (0.12 if billed else 0)
 
 
 def test_fallback_cost_bills_a_mid_output_decline_at_its_own_rates():

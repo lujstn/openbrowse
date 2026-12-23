@@ -2456,3 +2456,56 @@ async def test_an_empty_reply_says_what_came_back_instead(monkeypatch):
     message = str(caught.value)
     assert "returned no answer text" in message
     assert "reason=content_filter" in message and "output=reasoning" in message
+
+
+async def test_openai_cache_writes_reach_the_cost(monkeypatch):
+    llm = _responses_llm(monkeypatch, "medium")
+    response = _fake_response()
+    response.usage.input_tokens_details.cache_write_tokens = 30
+    _patch_client(monkeypatch, llm, response)
+    result = await llm.ainvoke(_messages())
+    assert result.usage.prompt_cache_creation_tokens == 30
+
+
+async def test_overlapping_truncated_replies_restore_the_original_limits(monkeypatch):
+    from browser_use import ChatAnthropic
+    from browser_use.llm.exceptions import ModelOutputTruncatedError
+
+    from openbrowse.agent import runner
+
+    llm = runner._RepairingChatAnthropic(model="claude-sonnet-5", api_key="k", max_tokens=16384)
+    limits = (llm.max_tokens, llm.timeout)
+    seen = []
+
+    async def fake(self, messages, output_format=None, **_):
+        if messages not in seen:
+            seen.append(messages)
+            raise ModelOutputTruncatedError(message="cut", model="claude-sonnet-5")
+        assert self.max_tokens == 64000 and self._force_stream
+        await asyncio.sleep(messages[0])
+        assert self.max_tokens == 64000 and self._force_stream
+        return "ok"
+
+    monkeypatch.setattr(ChatAnthropic, "ainvoke", fake)
+    assert await asyncio.gather(llm.ainvoke([0.01]), llm.ainvoke([0.05])) == ["ok", "ok"]
+    assert (llm.max_tokens, llm.timeout) == limits
+    assert not llm._force_stream
+
+
+async def test_a_stalled_fallback_lookup_gives_up_and_is_remembered(monkeypatch):
+    from openbrowse.agent import runner
+
+    monkeypatch.setattr(runner, "_ALLOWED_FALLBACKS_LOOKUP_S", 0.01)
+    monkeypatch.setattr(runner, "_ALLOWED_FALLBACKS", {})
+    calls = []
+
+    async def retrieve(model_id, betas):
+        calls.append(model_id)
+        await asyncio.sleep(5)
+
+    client = types.SimpleNamespace(
+        beta=types.SimpleNamespace(models=types.SimpleNamespace(retrieve=retrieve))
+    )
+    assert await runner._allowed_fallbacks(client, "claude-opus-5-6") == ()
+    assert await runner._allowed_fallbacks(client, "claude-opus-5-6") == ()
+    assert calls == ["claude-opus-5-6"]

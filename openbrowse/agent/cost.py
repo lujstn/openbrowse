@@ -194,7 +194,10 @@ def usage_cost(model_id: str, usage: Any) -> float:
 
 
 def _field(obj: Any, key: str) -> Any:
-    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+    if isinstance(obj, dict):
+        return obj.get(key)
+    # @nonobvious(forced-by): "from" is a Python keyword, so the SDK names it from_.
+    return getattr(obj, key, None) or getattr(obj, f"{key}_", None)
 
 
 def _anthropic_attempt_cost(model_id: str, usage: Any, multiplier: float) -> float:
@@ -217,23 +220,38 @@ def _anthropic_attempt_cost(model_id: str, usage: Any, multiplier: float) -> flo
     )
 
 
+# @nonobvious(forced-by): Anthropic bills the input of a request these classifiers
+# decline before any output, and no other category's.
+_BILLED_DECLINES = frozenset({"bio", "frontier_llm", "reasoning_extraction"})
+
+
 def fallback_cost(requested_model: str, message: Any, multiplier: float = 1.0) -> float | None:
     """USD cost of an Anthropic reply that a server-side fallback served, priced
     per attempt at the rates of the model that ran it; None when the requested
     model served the reply itself, so ordinary pricing applies.
 
-    An attempt that declined before producing output is not billed. The top-level
-    usage covers only the serving attempt, so ``usage.iterations`` is the record
-    whenever the API returns it.
+    An attempt that declined before producing output is billed only for the
+    categories in ``_BILLED_DECLINES``. The top-level usage covers only the serving
+    attempt, so ``usage.iterations`` is the record whenever the API returns it.
     """
     usage = getattr(message, "usage", None)
     iterations = _field(usage, "iterations") if usage is not None else None
     if iterations:
         if not any(_field(i, "type") == "fallback_message" for i in iterations):
             return None
+        declined = {
+            _field(_field(b, "from"), "model"): _field(_field(b, "trigger"), "category")
+            for b in getattr(message, "content", None) or []
+            if _field(b, "type") == "fallback"
+        }
         total = 0.0
         for attempt in iterations:
-            if _field(attempt, "type") != "fallback_message" and not _field(attempt, "output_tokens"):
+            if (
+                _field(attempt, "type") != "fallback_message"
+                and not _field(attempt, "output_tokens")
+                and declined.get(_field(attempt, "model") or requested_model)
+                not in _BILLED_DECLINES
+            ):
                 continue
             total += _anthropic_attempt_cost(
                 _field(attempt, "model") or requested_model, attempt, multiplier

@@ -257,14 +257,14 @@ def merge_parallel_tool_calls(
 
 
 def unwrap_tool_name_envelope(tool_input: dict, tool_name: str | None) -> bool:
-    """Lift ``{"AgentOutput": {...}}`` up to ``{...}`` when the tool's own name is
-    the only key. Claude Haiku 5.5 with reasoning off nests its reply this way.
+    """Lift ``{"<tool name>": {...}}`` up to ``{...}`` when that is the only key.
+    Claude Haiku 5.5 with reasoning off nests its reply this way.
     Mutates *tool_input* in place; returns True on a repair.
     """
     if not tool_name or set(tool_input) != {tool_name}:
         return False
     inner = tool_input[tool_name]
-    if not isinstance(inner, dict) or not inner.get("action"):
+    if not isinstance(inner, dict) or not inner:
         return False
     tool_input.clear()
     tool_input.update(inner)
