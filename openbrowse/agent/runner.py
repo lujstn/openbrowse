@@ -8,7 +8,9 @@ import logging
 import re
 import time
 import traceback
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1030,9 +1032,10 @@ class _ResponsesChatOpenAI(ChatOpenAI):
         async def _once(msgs: Any) -> Any:
             params = self._build_request(msgs, output_format)
             response = await self._create_with_summary_fallback(params)
+            usage = self._usage_from_responses(response)
+            _note_reply(usage)
             self._raise_if_truncated(response)
             text = self._output_text(response)
-            usage = self._usage_from_responses(response)
             summary_box["text"] = self._reasoning_summary(response)
             stop_reason = getattr(response, "status", None)
             if output_format is None:
@@ -1051,7 +1054,8 @@ class _ResponsesChatOpenAI(ChatOpenAI):
 
         try:
             try:
-                result = await _invoke_with_action_repair(_once, messages, output_format)
+                with _counting_unreturned_replies(self):
+                    result = await _invoke_with_action_repair(_once, messages, output_format)
             except (ModelProviderError, ModelOutputTruncatedError):
                 raise
             except RateLimitError as e:
@@ -1201,6 +1205,56 @@ def _has_no_narrative(completion: Any) -> bool:
     if not any(hasattr(completion, f) for f in _NARRATIVE_FIELDS):
         return False
     return not any(str(getattr(completion, f, "") or "").strip() for f in _NARRATIVE_FIELDS)
+
+
+class _UsageSink:
+    """Billed usage browser-use never sees, added to the agent's own usage history so
+    costs, token totals and spending caps all include it. Calls made before the agent
+    exists are held until it does."""
+
+    def __init__(self) -> None:
+        self._service: Any = None
+        self._held: list[tuple[str, ChatInvokeUsage]] = []
+
+    def add(self, model: str, usage: ChatInvokeUsage) -> None:
+        if self._service is None:
+            self._held.append((model, usage))
+        else:
+            self._service.add_usage(model, usage)
+
+    def attach(self, service: Any) -> None:
+        self._service = service
+        held, self._held = self._held, []
+        for model, usage in held:
+            service.add_usage(model, usage)
+
+
+_REPLIES: ContextVar[list[ChatInvokeUsage] | None] = ContextVar("_REPLIES", default=None)
+
+
+def _note_reply(usage: ChatInvokeUsage | None) -> None:
+    replies = _REPLIES.get()
+    if replies is not None and usage is not None:
+        replies.append(usage)
+
+
+@contextmanager
+def _counting_unreturned_replies(llm: Any) -> Iterator[None]:
+    """Record every reply that was billed but not returned, because it was cut off,
+    rejected or asked for again. browser-use records the returned one, always the
+    last, and nothing at all when the call raises."""
+    replies: list[ChatInvokeUsage] = []
+    token = _REPLIES.set(replies)
+    try:
+        yield
+        if replies:
+            replies.pop()
+    finally:
+        _REPLIES.reset(token)
+        sink = getattr(llm, "_usage_sink", None)
+        if sink is not None:
+            for usage in replies:
+                sink.add(llm.model, usage)
 
 
 async def _invoke_with_action_repair(
@@ -1372,6 +1426,10 @@ class _RepairingChatAnthropic(ChatAnthropic):
         else:
             response = await super()._create_message(**params)
         try:
+            _note_reply(self._get_usage(response))
+        except Exception:
+            logger.debug("could not note a reply's usage", exc_info=True)
+        try:
             repair_anthropic_message(
                 response,
                 output_tool_name=output_tool,
@@ -1463,7 +1521,8 @@ class _RepairingChatAnthropic(ChatAnthropic):
         return final
 
     async def ainvoke(self, messages: Any, output_format: Any = None, **kwargs: Any) -> Any:
-        result = await self._ainvoke_inner(messages, output_format, **kwargs)
+        with _counting_unreturned_replies(self):
+            result = await self._ainvoke_inner(messages, output_format, **kwargs)
         await _settle_code_stream(self, result, output_format)
         thinking_text = " ".join((getattr(result, "thinking", None) or "").split())
         if thinking_text:
@@ -2173,6 +2232,9 @@ async def _derive_north_star(llm: Any, task: str) -> str:
         resp = await llm.ainvoke(
             [UserMessage(content=f"{_GOAL_PROMPT}\n\nTASK:\n{task}")]
         )
+        sink = getattr(llm, "_usage_sink", None)
+        if sink is not None and getattr(resp, "usage", None):
+            sink.add(llm.model, resp.usage)
         text = " ".join((getattr(resp, "completion", None) or str(resp)).split())
         if text:
             return text[:400]
@@ -2278,7 +2340,9 @@ def _turn_step_cap(agent: Any) -> int:
     return taken + _TURN_STEP_BUDGET
 
 
-def _north_star_preflight(requested_model: str, text: str) -> asyncio.Task | None:
+def _north_star_preflight(
+    requested_model: str, text: str, sink: _UsageSink | None = None
+) -> asyncio.Task | None:
     """Start the one-line North Star call for a turn, so it overlaps with the
     browser launch (first turn) or with the agent waking up (a follow-up).
     """
@@ -2286,6 +2350,7 @@ def _north_star_preflight(requested_model: str, text: str) -> asyncio.Task | Non
         spec = model_reasoning(requested_model)
         preflight_effort = "none" if spec.can_disable else spec.efforts[0]
         _, _, preflight_llm = _build_llm(requested_model, preflight_effort)
+        preflight_llm._usage_sink = sink
         try:
             # @nonobvious(forced-by): thinking counts toward max_tokens, so an
             # always-thinking model needs room to reason before the one line.
@@ -2649,13 +2714,15 @@ async def run_agent_session(session_id: str) -> None:
         return
 
     llm._activity_session = session_id
+    usage_sink = _UsageSink()
+    llm._usage_sink = usage_sink
 
     # @nonobvious(means): a keep-alive session outlives its browser — the idle
     # timeout, an eviction or a restart all release Chrome while the conversation
     # stays open — so a follow-up landing here cold carries the earlier turns in
     # its prompt. Empty for a session that has not spoken yet.
     replayed = await live.replay_preamble(session_id, task) if keep_alive else ""
-    north_star_task = _north_star_preflight(requested_model, replayed or task)
+    north_star_task = _north_star_preflight(requested_model, replayed or task, usage_sink)
 
     profile_state_file: Path | None = None
     profile_sync: ProfileSync | None = None
@@ -3218,6 +3285,7 @@ async def run_agent_session(session_id: str) -> None:
 
         screenshot_action_entry = tools.registry.registry.actions.get("screenshot")
         agent = Agent(**agent_kwargs)
+        usage_sink.attach(agent.token_cost_service)
         _restore_screenshot_action(tools, screenshot_action_entry, agent)
         entry = live.register(session_id, agent)
         if store is not None and agent.file_system is not None:
@@ -3287,6 +3355,7 @@ async def run_agent_session(session_id: str) -> None:
                 preflight=_north_star_preflight(
                     requested_model,
                     f"Earlier in this session they asked: {task}\nNow they ask: {follow_up}",
+                    usage_sink,
                 ),
                 output_schema=output_schema,
                 output_model=output_model,

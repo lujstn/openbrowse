@@ -228,7 +228,8 @@ _BILLED_DECLINES = frozenset({"bio", "frontier_llm", "reasoning_extraction"})
 def fallback_cost(requested_model: str, message: Any, multiplier: float = 1.0) -> float | None:
     """USD cost of an Anthropic reply that a server-side fallback served, priced
     per attempt at the rates of the model that ran it; None when the requested
-    model served the reply itself, so ordinary pricing applies.
+    model served the reply itself, so ordinary pricing applies. A refusal that is
+    not billed costs 0.
 
     An attempt that declined before producing output is billed only for the
     categories in ``_BILLED_DECLINES``. The top-level usage covers only the serving
@@ -236,26 +237,32 @@ def fallback_cost(requested_model: str, message: Any, multiplier: float = 1.0) -
     """
     usage = getattr(message, "usage", None)
     iterations = _field(usage, "iterations") if usage is not None else None
+    refused = _field(message, "stop_reason") == "refusal"
+    refusal_category = _field(_field(message, "stop_details"), "category") if refused else None
+    fell_back = any(_field(i, "type") == "fallback_message" for i in iterations or [])
+    if refused and not fell_back and usage is not None:
+        if not _field(usage, "output_tokens") and refusal_category not in _BILLED_DECLINES:
+            return 0.0
     if iterations:
-        if not any(_field(i, "type") == "fallback_message" for i in iterations):
+        if not fell_back:
             return None
         declined = {
             _field(_field(b, "from"), "model"): _field(_field(b, "trigger"), "category")
             for b in getattr(message, "content", None) or []
             if _field(b, "type") == "fallback"
         }
+        if refused:
+            declined[_field(message, "model")] = refusal_category
         total = 0.0
         for attempt in iterations:
+            model = _field(attempt, "model") or requested_model
             if (
-                _field(attempt, "type") != "fallback_message"
+                (_field(attempt, "type") != "fallback_message" or model in declined)
                 and not _field(attempt, "output_tokens")
-                and declined.get(_field(attempt, "model") or requested_model)
-                not in _BILLED_DECLINES
+                and declined.get(model) not in _BILLED_DECLINES
             ):
                 continue
-            total += _anthropic_attempt_cost(
-                _field(attempt, "model") or requested_model, attempt, multiplier
-            )
+            total += _anthropic_attempt_cost(model, attempt, multiplier)
         return total
     served = getattr(message, "model", None) or requested_model
     for block in getattr(message, "content", None) or []:

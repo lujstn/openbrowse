@@ -286,3 +286,35 @@ def test_history_cost_sums_entries():
     ]
     total = cost.history_cost(entries)
     assert round(total, 10) == round((1000 * 5 + 1000 * 0.2) / 1_000_000, 10)
+
+
+@pytest.mark.parametrize(
+    ("category", "output", "expected"),
+    [("cyber", 0, 0.0), (None, 0, 0.0), ("bio", 0, None), ("cyber", 5, None)],
+)
+def test_a_refusal_with_no_fallback_costs_nothing_only_when_unbilled(category, output, expected):
+    message = SimpleNamespace(
+        model="claude-opus-5-5",
+        content=[],
+        stop_reason="refusal",
+        stop_details=SimpleNamespace(category=category),
+        usage=SimpleNamespace(input_tokens=1000, output_tokens=output, iterations=None),
+    )
+    assert cost.fallback_cost("claude-opus-5-5", message) == expected
+
+
+@pytest.mark.parametrize(("category", "billed"), [("cyber", False), ("bio", True)])
+def test_a_fallback_that_also_refuses_is_billed_by_its_own_category(category, billed):
+    message = SimpleNamespace(
+        model="claude-opus-5",
+        content=[],
+        stop_reason="refusal",
+        stop_details=SimpleNamespace(category=category),
+        usage=SimpleNamespace(
+            iterations=[
+                _attempt("message", "claude-opus-5-5", 1000, 0),
+                _attempt("fallback_message", "claude-opus-5", 1000, 0),
+            ]
+        ),
+    )
+    assert cost.fallback_cost("claude-opus-5-5", message) == (0.005 if billed else 0.0)
