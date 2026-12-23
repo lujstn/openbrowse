@@ -8,6 +8,7 @@ merely been opened. These replay two real Marshmallow role pages through each st
 
 from __future__ import annotations
 
+import asyncio
 import json
 import types
 from pathlib import Path
@@ -229,3 +230,190 @@ async def test_the_page_reader_is_told_a_value_must_be_about_the_record_itself(f
     assert "about this record itself" in model.system
     assert "matches one of a field's options" in model.system
     assert "such as a requirement" in model.system
+
+
+def _plan_store() -> OutputStore:
+    text = {"type": ["string", "null"]}
+    return OutputStore(
+        json_schema_to_pydantic(
+            {
+                "type": "object",
+                "properties": {
+                    "plans": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": text,
+                                "sourceUrl": text,
+                                "support": text,
+                                "seats": {"type": ["integer", "null"]},
+                                "trial": {"type": ["boolean", "null"]},
+                                "contacts": {
+                                    "type": "array",
+                                    "items": {"type": "object", "properties": {"email": text}},
+                                },
+                            },
+                        },
+                    }
+                },
+            },
+            "Out",
+        )
+    )
+
+
+PRICING = {
+    "url": "https://example.com/pricing",
+    "title": "Pricing",
+    "text": "Starter: email support. Pro: phone support. Founded in 2025.",
+    "jsonld": {"isAccessibleForFree": True},
+}
+
+
+class _PlanModel:
+    def __init__(self, reply):
+        self.reply = reply
+        self.prompts: list[str] = []
+
+    async def ainvoke(self, messages, output_format=None, **_):
+        self.prompts.append(messages[-1].content)
+        data = self.reply(messages[-1].content)
+        known = {k: v for k, v in data.items() if k in output_format.model_fields}
+        return types.SimpleNamespace(completion=output_format(**known))
+
+
+def _plans(count: int, page: dict = PRICING) -> tuple[OutputStore, dict]:
+    store = _plan_store()
+    for n in range(count):
+        store.data.setdefault("plans", []).append(
+            {"name": ["Starter", "Pro"][n] if n < 2 else f"Plan {n}", "sourceUrl": page["url"]}
+        )
+    return store, {tools_mod._READ_PAGES_KEY: [page], "_visited": set()}
+
+
+async def test_items_sharing_a_page_are_each_named_to_the_reader(fs):
+    store, clipboard = _plans(2)
+    model = _PlanModel(
+        lambda p: {"support": "phone support" if '"name": "Pro"' in p else "email support"}
+    )
+    await _call(_fill_tools(store, clipboard), "fill_from_pages", fs, llm=model)
+    assert [p["support"] for p in store.data["plans"]] == ["email support", "phone support"]
+
+
+async def test_items_past_the_first_batch_of_a_shared_page_are_still_read(fs):
+    store, clipboard = _plans(tools_mod._FILL_BATCH + 2)
+    tools = _fill_tools(store, clipboard)
+    model = _PlanModel(lambda _: {})
+    await _call(tools, "fill_from_pages", fs, llm=model)
+    assert tools_mod._fill_pending(store, clipboard, "support") == 2
+    await _call(tools, "fill_from_pages", fs, llm=model)
+    assert tools_mod._fill_pending(store, clipboard, "support") == 0
+    assert len(model.prompts) == tools_mod._FILL_BATCH + 2
+
+
+async def test_nested_objects_are_left_to_the_agent(fs):
+    store, clipboard = _plans(1)
+    assert "contacts" not in tools_mod._fillable_fields(store)
+    assert "support" in tools_mod._fillable_fields(store)
+
+
+@pytest.mark.parametrize(
+    ("value", "quote", "page", "stated"),
+    [
+        (5, None, "Founded in 2025", False),
+        (5, None, "Up to 5 seats", True),
+        (90000, None, "\u00a390,000 a year", True),
+        (90000, "\u00a390k", "Pay: \u00a390k", True),
+        (12.5, None, "\u00a312.50 per hour", True),
+        (30000.5, None, "\u00a330,000.50", True),
+        (12.5, None, "\u00a312.55 per hour", False),
+        (True, None, '{"isAccessibleForFree": true}', False),
+        (True, "Free trial", "Free trial for a month", True),
+        ("\u6771\u4eac", None, "Office in London", False),
+        ("\u6771\u4eac", None, "\u6771\u4eac office", True),
+        ("Head", "\u2014", "Office in London", False),
+    ],
+)
+def test_a_value_has_to_be_stated_on_its_page(value, quote, page, stated):
+    assert bool(tools_mod._grounded_on_page(value, quote, tools_mod._norm_evidence(page))) is stated
+
+
+def test_an_item_whose_own_page_failed_does_not_borrow_another_items_page():
+    a, b = ("https://boards.example.com/123456/jobs/a", "https://boards.example.com/123456/jobs/b")
+    page = {"url": a, "text": "Role A"}
+    assert tools_mod._page_for_item(a, {a: page}, {a, b}) is page
+    assert tools_mod._page_for_item(b, {a: page}, {a, b}) is None
+
+
+async def test_a_page_that_could_not_be_read_is_not_reported_as_silent(fs):
+    store, clipboard = _plans(1)
+    tools = _fill_tools(store, clipboard)
+
+    def boom(_):
+        raise TimeoutError
+
+    await _call(tools, "fill_from_pages", fs, llm=_PlanModel(boom))
+    result = await _call(tools, "fill_from_pages", fs, llm=_PlanModel(boom))
+    assert "Found on no page" not in result.extracted_content
+    assert "could not be read" in result.extracted_content
+    assert "pages.json" in result.extracted_content
+
+
+async def test_one_stalled_page_does_not_cost_the_others_their_reply(fs, monkeypatch):
+    monkeypatch.setattr(tools_mod, "_FILL_CALL_TIMEOUT_S", 0.05)
+    store, clipboard = _plans(2)
+
+    class _Stalls(_PlanModel):
+        async def ainvoke(self, messages, output_format=None, **kw):
+            if '"name": "Pro"' in messages[-1].content:
+                await asyncio.sleep(5)
+            return await super().ainvoke(messages, output_format, **kw)
+
+    model = _Stalls(lambda _: {"support": "email support"})
+    await _call(_fill_tools(store, clipboard), "fill_from_pages", fs, llm=model)
+    assert store.data["plans"][0]["support"] == "email support"
+    assert tools_mod._fill_pending(store, clipboard, "support") == 1
+
+
+def test_short_structured_facts_survive_the_cut():
+    store, _ = _plans(1)
+    page = dict(PRICING, jsonld={"description": "long " * 5000, "baseSalary": {"value": 90000}})
+    prompt = tools_mod._page_fill_prompt(store, page, ["support"], store.data["plans"][0])
+    assert "baseSalary" in prompt
+
+
+async def test_a_page_read_on_the_second_try_replaces_its_failure(fs, monkeypatch):
+    store, clipboard = _plans(1)
+    clipboard[tools_mod._READ_PAGES_KEY] = [{"url": PRICING["url"], "error": "timed out"}]
+
+    async def reread(*_, **__):
+        return [PRICING]
+
+    monkeypatch.setattr(tools_mod, "_read_pages_impl", reread)
+    tools = _fill_tools(store, clipboard)
+    entry = tools.registry.registry.actions["read_pages"]
+    await entry.function(
+        params=entry.param_model(urls=[PRICING["url"]]), browser_session=object(), file_system=fs
+    )
+    assert clipboard[tools_mod._READ_PAGES_KEY] == [PRICING]
+    assert tools_mod._fill_pending(store, clipboard, "support") == 1
+
+
+async def test_removing_items_does_not_hide_the_ones_still_unread(fs):
+    store, clipboard = _plans(tools_mod._FILL_BATCH + 4)
+    tools = _fill_tools(store, clipboard)
+    model = _PlanModel(lambda _: {})
+    await _call(tools, "fill_from_pages", fs, llm=model)
+    await _call(tools, "remove_items", fs, indices=[0, 1, 2], reason="duplicates")
+    assert tools_mod._fill_pending(store, clipboard, "support") == 4
+    await _call(tools, "fill_from_pages", fs, llm=model)
+    last = tools_mod._FILL_BATCH + 3
+    assert all(any(f'"Plan {n}"' in p for p in model.prompts) for n in range(2, last + 1))
+
+
+def test_an_accented_value_already_drafted_is_not_repeated_as_an_extra():
+    page = dict(CLAIMS, link_text="Engineer \u2022 Malm\u00f6", title="Engineer Malm\u00f6", jsonld=None)
+    row = tools_mod._draft_row(_store(), page)
+    assert "Malm\u00f6" in json.dumps(row, ensure_ascii=False)
+    assert not any("Malm\u00f6" == e.get("value") for e in row.get("extra") or [])

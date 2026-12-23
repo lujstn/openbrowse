@@ -1301,7 +1301,7 @@ def _pages_for_save(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _norm_evidence(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+    return re.sub(r"[\W_]+", " ", (text or "").lower()).strip()
 
 
 def _evidence_contains(corpus: str, value: str) -> bool:
@@ -1312,7 +1312,7 @@ def _evidence_contains(corpus: str, value: str) -> bool:
     """
     if not corpus:
         return True
-    needle = re.sub(r"[^a-z0-9]+", "", (value or "").lower())
+    needle = _norm_evidence(value).replace(" ", "")
     if not needle:
         return True
     return needle in corpus.replace(" ", "")
@@ -1327,7 +1327,9 @@ def _extend_evidence_corpus(
             continue
         parts.append(_norm_evidence(page.get("text") or ""))
         if page.get("jsonld"):
-            parts.append(_norm_evidence(json.dumps(page["jsonld"], default=str)))
+            parts.append(
+                _norm_evidence(json.dumps(page["jsonld"], default=str, ensure_ascii=False))
+            )
     for txt in (clipboard.get("found_links_meta") or {}).values():
         parts.append(_norm_evidence(txt))
     clipboard["_evidence_corpus"] = " ".join(p for p in parts if p)[-2_000_000:]
@@ -2371,12 +2373,18 @@ class TabManager:
 _FILL_PAGE_CHARS = 30_000
 _FILL_JSONLD_CHARS = 6_000
 _FILL_BATCH = 16
+# @nonobvious(must-hold): under the 340 s a step allows beyond its own model call, so
+# one stalled page cannot cancel the step and discard every other page's reply.
+_FILL_CALL_TIMEOUT_S = 240
 _FILL_ATTEMPTED_KEY = "_fill_attempted"
 _FILL_FAILURES_KEY = "_fill_failures"
+_FILL_GAVE_UP_KEY = "_fill_gave_up"
+_FILL_CUT_KEY = "_fill_cut"
 _FILL_QUOTES = "page_quotes"
 _FILL_SYSTEM = (
-    "You read one web page and fill the listed fields for the single record it "
-    "describes, as each field's description defines it. Use only what this page "
+    "You read one web page and fill the listed fields for one record it describes, "
+    "as each field's description defines it. When the page describes several, the "
+    "record is the one whose known values are given. Use only what this page "
     "states, in its text or its structured data. A value must be about this record "
     "itself: a word that only matches one of a field's options, or a phrase about "
     "something else on the page such as a requirement, does not fill it. For every "
@@ -2412,38 +2420,59 @@ def _field_kind(annotation: Any) -> str:
     )
 
 
+def _holds_objects(annotation: Any) -> bool:
+    inner = _peel_optional(_loose_annotation(annotation))
+    if get_origin(inner) is list:
+        args = get_args(inner)
+        return bool(args) and _holds_objects(args[0])
+    return (
+        inner is dict
+        or get_origin(inner) is dict
+        or (isinstance(inner, type) and issubclass(inner, BaseModel))
+    )
+
+
 def _fillable_fields(store: OutputStore) -> list[str]:
+    """The item fields a page's text can be checked against. A nested object has no
+    single wording to look for, so those stay with the agent."""
     extra_field, _ = _extra_style_field(store)
     return [
         f
         for f in store.item_model.model_fields
         if f not in (extra_field, _item_url_field(store), _FILL_QUOTES)
+        and not _holds_objects(store.item_model.model_fields[f].annotation)
     ]
 
 
 _RECORD_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{16,}|\d{5,}", re.IGNORECASE)
 
 
-def _page_for_item(url: str, pages: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+def _page_for_item(
+    url: str, pages: dict[str, dict[str, Any]], item_urls: set[str]
+) -> dict[str, Any] | None:
     """The read page an item came from: its own URL, or failing that the one page
     sharing a record id with it, since an item's URL is often rewritten from the
-    page that embedded it to the ATS's own link."""
+    page that embedded it to the ATS's own link. A page that is another item's own
+    URL never matches: what they share is a company or board id."""
     if url in pages:
         return pages[url]
     ids = {m.lower() for m in _RECORD_ID.findall(url)}
     if not ids:
         return None
     matches = [
-        page for key, page in pages.items() if ids & {m.lower() for m in _RECORD_ID.findall(key)}
+        page
+        for key, page in pages.items()
+        if key not in item_urls and ids & {m.lower() for m in _RECORD_ID.findall(key)}
     ]
     return matches[0] if len(matches) == 1 else None
 
 
 def _fill_targets(
     store: OutputStore, clipboard: dict[str, Any], fields: list[str]
-) -> list[tuple[int, dict[str, Any], list[str]]]:
+) -> list[tuple[int, dict[str, Any], list[str], tuple[str, int]]]:
     """(item index, its read page, the given fields still empty on it and not yet
-    looked for on that page), for every item whose own page read_pages saved."""
+    looked for, its key), for every item whose own page read_pages saved. The key is
+    the page and the item's index, which ``_remap_read_items`` shifts on a removal."""
     url_field = _item_url_field(store)
     if not url_field or not store.array_field:
         return []
@@ -2454,25 +2483,48 @@ def _fill_targets(
     }
     attempted = clipboard.get(_FILL_ATTEMPTED_KEY) or set()
     out = []
-    for i, item in enumerate(store.data.get(store.array_field) or []):
+    items = store.data.get(store.array_field) or []
+    item_urls = {
+        _norm_url(str(it.get(url_field) or "")) for it in items if isinstance(it, dict)
+    }
+    for i, item in enumerate(items):
         if not isinstance(item, dict):
             continue
-        page = _page_for_item(_norm_url(str(item.get(url_field) or "")), pages)
+        page = _page_for_item(_norm_url(str(item.get(url_field) or "")), pages, item_urls)
         if page is None:
             continue
-        key = _norm_url(str(page.get("url") or ""))
+        key = (_norm_url(str(page.get("url") or "")), i)
         empty = [
             f
             for f in fields
             if _is_empty_value_like(item.get(f)) and (key, f) not in attempted
         ]
         if empty:
-            out.append((i, page, empty))
+            out.append((i, page, empty, key))
     return out
 
 
-def _page_fill_prompt(store: OutputStore, page: dict[str, Any], fields: list[str]) -> str:
+def _shortest_first(value: Any) -> Any:
+    """Structured data with each object's shortest values first, so cutting it to
+    length loses the end of a description the page text repeats, not a salary or a
+    date that happened to follow it."""
+    if isinstance(value, list):
+        return [_shortest_first(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    pairs = [(k, _shortest_first(v)) for k, v in value.items()]
+    return dict(sorted(pairs, key=lambda kv: len(json.dumps(kv[1], default=str))))
+
+
+def _page_fill_prompt(
+    store: OutputStore, page: dict[str, Any], fields: list[str], item: dict[str, Any]
+) -> str:
     model_fields = store.item_model.model_fields
+    known = {
+        k: v[:200] if isinstance(v, str) else v
+        for k, v in item.items()
+        if isinstance(v, (str, int, float)) and not _is_empty_value_like(v)
+    }
     lines = []
     for f in fields:
         description = model_fields[f].description
@@ -2480,12 +2532,13 @@ def _page_fill_prompt(store: OutputStore, page: dict[str, Any], fields: list[str
         lines.append(f"{line}: {description}" if description else line)
     jsonld = page.get("jsonld")
     structured = (
-        json.dumps(jsonld, default=str, ensure_ascii=False)[:_FILL_JSONLD_CHARS]
+        json.dumps(_shortest_first(jsonld), default=str, ensure_ascii=False)[:_FILL_JSONLD_CHARS]
         if jsonld
         else "none"
     )
     return (
-        "Fields to fill:\n" + "\n".join(lines)
+        f"The record, by its known values:\n{json.dumps(known, default=str, ensure_ascii=False)}"
+        + "\n\nFields to fill:\n" + "\n".join(lines)
         + f"\n\nPage: {page.get('title') or ''} {page.get('url') or ''}"
         + f"\n\nStructured data on the page (JSON-LD):\n{structured}"
         + f"\n\nPage text:\n{(page.get('text') or '')[:_FILL_PAGE_CHARS]}"
@@ -2496,15 +2549,20 @@ def _grounded_on_page(value: Any, quote: str | None, page_norm: str) -> bool:
     """True when the page states the value, or states the quoted line it was read
     from. A long passage also needs nearly all its words on the page, so a reworded
     summary cannot ride in on one real quote."""
-    if isinstance(value, bool):
-        text = str(value).lower()
-    elif isinstance(value, float) and value.is_integer():
-        text = str(int(value))
+    text = str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+    if isinstance(value, (int, float)):
+        # @nonobvious(must-hold): a bare true or 5 occurs on almost any page, inside
+        # unrelated data or a longer number, so a yes/no value needs its quoted line
+        # and a number has to stand on its own.
+        trailing = "0*" if "." in text else ""
+        stated = not isinstance(value, bool) and re.search(
+            r"(?<!\d)" + r" ?".join(re.findall(r"\d", text)) + trailing + r"(?!\d)", page_norm
+        )
     else:
-        text = str(value)
-    if _evidence_contains(page_norm, text):
+        stated = bool(_norm_evidence(text)) and _evidence_contains(page_norm, text)
+    if stated:
         return True
-    if not quote or not _evidence_contains(page_norm, quote):
+    if not _norm_evidence(quote or "") or not _evidence_contains(page_norm, quote or ""):
         return False
     if len(text) <= 40:
         return True
@@ -2513,7 +2571,11 @@ def _grounded_on_page(value: Any, quote: str | None, page_norm: str) -> bool:
 
 
 async def _read_fields_from_page(
-    llm: BaseChatModel, store: OutputStore, page: dict[str, Any], fields: list[str]
+    llm: BaseChatModel,
+    store: OutputStore,
+    page: dict[str, Any],
+    fields: list[str],
+    item: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, str]]:
     model_fields = store.item_model.model_fields
     spec: dict[str, Any] = {
@@ -2521,12 +2583,15 @@ async def _read_fields_from_page(
     }
     spec[_FILL_QUOTES] = (list[_PageQuote], Field(default_factory=list))
     reply_model = create_model("PageFields", **spec)
-    reply = await llm.ainvoke(
-        [
-            SystemMessage(content=_FILL_SYSTEM),
-            UserMessage(content=_page_fill_prompt(store, page, fields)),
-        ],
-        output_format=reply_model,
+    reply = await asyncio.wait_for(
+        llm.ainvoke(
+            [
+                SystemMessage(content=_FILL_SYSTEM),
+                UserMessage(content=_page_fill_prompt(store, page, fields, item)),
+            ],
+            output_format=reply_model,
+        ),
+        _FILL_CALL_TIMEOUT_S,
     )
     data = reply.completion
     quotes = {
@@ -2637,11 +2702,14 @@ def register_tab_tools(
             # last one survives — and the result text tells the agent pages.json
             # holds them all.
             all_pages = list(clipboard.setdefault(_READ_PAGES_KEY, []))
-            seen_urls = {_norm_url(str(p.get("url") or "")) for p in all_pages}
+            seen_urls = {_norm_url(str(p.get("url") or "")): i for i, p in enumerate(all_pages)}
             for page in pages:
-                if _norm_url(str(page.get("url") or "")) not in seen_urls:
+                key = _norm_url(str(page.get("url") or ""))
+                if key not in seen_urls:
+                    seen_urls[key] = len(all_pages)
                     all_pages.append(page)
-                    seen_urls.add(_norm_url(str(page.get("url") or "")))
+                elif all_pages[seen_urls[key]].get("error") and not page.get("error"):
+                    all_pages[seen_urls[key]] = page
             clipboard[_READ_PAGES_KEY] = all_pages
             try:
                 await file_system.write_file(
@@ -2856,10 +2924,13 @@ def register_tab_tools(
                 )
                 return ActionResult(extracted_content=note, long_term_memory=note)
             batch, rest = targets[:_FILL_BATCH], targets[_FILL_BATCH:]
+            items = store.data[store.array_field]
             replies = await asyncio.gather(
                 *(
-                    _read_fields_from_page(page_extraction_llm, store, page, flds)
-                    for _, page, flds in batch
+                    _read_fields_from_page(
+                        page_extraction_llm, store, page, flds, items[index]
+                    )
+                    for index, page, flds, _ in batch
                 ),
                 return_exceptions=True,
             )
@@ -2869,8 +2940,9 @@ def register_tab_tools(
             filled: Counter = Counter()
             refused: list[str] = []
             unread = 0
-            for (index, page, flds), reply in zip(batch, replies):
-                key = _norm_url(str(page.get("url") or ""))
+            gave_up: set[str] = clipboard.setdefault(_FILL_GAVE_UP_KEY, set())
+            cut: set[str] = clipboard.setdefault(_FILL_CUT_KEY, set())
+            for (index, page, flds, key), reply in zip(batch, replies):
                 if isinstance(reply, BaseException):
                     failures[key] = failures.get(key, 0) + 1
                     logger.warning("fill_from_pages: %s failed: %s", key, reply)
@@ -2880,13 +2952,16 @@ def register_tab_tools(
                         unread += 1
                         continue
                     attempted.update((key, f) for f in flds)
+                    gave_up.add(key[0])
                     continue
+                if len(page.get("text") or "") > _FILL_PAGE_CHARS:
+                    cut.add(key[0])
                 attempted.update((key, f) for f in flds)
                 looked.update(flds)
                 values, quotes = reply
                 page_norm = _norm_evidence(
                     f"{page.get('text') or ''} "
-                    f"{json.dumps(page.get('jsonld') or {}, default=str)}"
+                    f"{json.dumps(page.get('jsonld') or {}, default=str, ensure_ascii=False)}"
                 )
                 for f, value in values.items():
                     if isinstance(value, list):
@@ -2937,6 +3012,16 @@ def register_tab_tools(
                 parts.append(
                     f"{len(rest)} more item(s) are still to read: call fill_from_pages() "
                     "again."
+                )
+            elif still_empty and (gave_up or cut):
+                unseen = [f"{u} could not be read" for u in sorted(gave_up)] + [
+                    f"{u} was too long to read to the end" for u in sorted(cut - gave_up)
+                ]
+                parts.append(
+                    "Still empty: " + ", ".join(still_empty) + ". Before marking those "
+                    f"absent, search pages.json for them, because {'; '.join(unseen[:5])}"
+                    + (f"; and {len(unseen) - 5} more" if len(unseen) > 5 else "")
+                    + "."
                 )
             elif still_empty:
                 parts.append(
@@ -4695,7 +4780,9 @@ def _draft_row(store: OutputStore, page: dict[str, Any]) -> dict[str, Any]:
         }
         link_text = page.get("link_text") or ""
         if link_text:
-            stored_blob = _norm_evidence(json.dumps(row, default=str)).replace(" ", "")
+            stored_blob = _norm_evidence(
+                json.dumps(row, default=str, ensure_ascii=False)
+            ).replace(" ", "")
             residue = [
                 seg.strip()
                 for seg in re.split(r"[•|·\n]+", link_text)
@@ -4820,20 +4907,26 @@ def _refresh_read_items(
 
 
 def _remap_read_items(clipboard: dict[str, Any] | None, removed: list[int]) -> None:
-    """Shift the permanently-recorded read-item indices after a removal so the
-    provenance in ``_read_items`` keeps pointing at the same items.
+    """Shift the recorded item indices after a removal, so which items were read and
+    which fields were looked for keep pointing at the same items.
     """
     if clipboard is None:
         return
-    read = clipboard.get("_read_items")
-    if not read:
-        return
     removed_set = set(removed)
-    clipboard["_read_items"] = {
-        i - sum(1 for r in removed_set if r < i)
-        for i in read
-        if i not in removed_set
-    }
+
+    def shifted(i: int) -> int:
+        return i - sum(1 for r in removed_set if r < i)
+
+    if read := clipboard.get("_read_items"):
+        clipboard["_read_items"] = {shifted(i) for i in read if i not in removed_set}
+    if attempted := clipboard.get(_FILL_ATTEMPTED_KEY):
+        clipboard[_FILL_ATTEMPTED_KEY] = {
+            ((url, shifted(i)), f) for (url, i), f in attempted if i not in removed_set
+        }
+    if failures := clipboard.get(_FILL_FAILURES_KEY):
+        clipboard[_FILL_FAILURES_KEY] = {
+            (url, shifted(i)): n for (url, i), n in failures.items() if i not in removed_set
+        }
 
 
 def _tolerate_json_list(value: Any) -> Any:
