@@ -1087,7 +1087,7 @@ class _ResponsesChatOpenAI(ChatOpenAI):
 
 _MISSING_ACTION_CORRECTION = (
     'Your reply was rejected: it contained no executable "action" field. The prose '
-    "fields (thinking, plan_update, next_goal and so on) describe intent but execute "
+    "fields (plan_update, next_goal and so on) describe intent but execute "
     'NOTHING — only the "action" list runs. Respond again with the same content plus '
     '"action": [{"<action_name>": {<parameters>}}]. Do not put action parameters at '
     'the top level: to run code, that is '
@@ -1097,7 +1097,7 @@ _MISSING_ACTION_CORRECTION = (
 )
 _MISSING_ACTION_FINAL = (
     'Rejected again: still no valid "action" field. Reply now with minimal prose and '
-    'the "action" list — e.g. {"thinking": "...", "action": [{"<action_name>": '
+    'the "action" list — e.g. {"next_goal": "...", "action": [{"<action_name>": '
     "{<parameters>}}]}. Nothing you write executes without it."
 )
 
@@ -1793,6 +1793,18 @@ def model_reasoning(model: str) -> ModelReasoning:
     return _MODEL_REASONING[model_id]
 
 
+def _wants_thinking_field(model_id: str) -> bool:
+    """Whether a model's replies carry browser-use's own ``thinking`` field.
+
+    @nonobvious(forced-by): Claude's safety classifiers treat a tool field that asks
+    for reasoning as an attempt to extract it, and Opus 5.6 and Sonnet 5.6 decline
+    every step over it. Claude models that always reason lose nothing without it,
+    because their reasoning arrives in its own blocks.
+    """
+    spec = _MODEL_REASONING.get(model_id)
+    return spec is None or spec.can_disable or spec.style != "adaptive"
+
+
 def valid_efforts(model: str) -> list[str]:
     spec = model_reasoning(model)
     out = ["default"]
@@ -1903,10 +1915,10 @@ def _build_llm(model: str, reasoning_effort: str | None) -> tuple[str, str, Any]
     if effort == "none":
         kwargs["thinking"] = {"type": "disabled"}
     elif effort == "default" and not spec.can_disable:
-        # @nonobvious(forced-by): equivalent to omitting on the wire, but
-        # browser-use forces tool_choice "tool" whenever thinking is unset, and
-        # always-thinking models such as Opus 5.5 reject forced tool choice.
-        kwargs["thinking"] = {"type": "adaptive"}
+        # @nonobvious(forced-by): browser-use forces tool_choice "tool" whenever
+        # thinking is unset, and always-thinking models such as Opus 5.5 reject
+        # forced tool choice. The summary is the only reasoning the feed can show.
+        kwargs["thinking"] = {"type": "adaptive", "display": "summarized"}
     elif effort != "default":
         if spec.style == "adaptive":
             kwargs["thinking"] = {"type": "adaptive", "display": "summarized"}
@@ -3230,6 +3242,7 @@ async def run_agent_session(session_id: str) -> None:
             # @nonobvious(means): lets store/file work batch into one LLM step;
             # the chain still truncates at the first page-changing action.
             "max_actions_per_step": 8,
+            "use_thinking": _wants_thinking_field(model),
             # @nonobvious(forced-by): default URL shortening corrupts long UUID
             # query params in the LLM's view; a huge limit disables it.
             "_url_shortening_limit": 100_000,
@@ -3262,7 +3275,7 @@ async def run_agent_session(session_id: str) -> None:
             llm,
             agent_kwargs["max_actions_per_step"],
             solving_available=solving_available,
-            use_thinking=bool(agent_kwargs.get("use_thinking", True)),
+            use_thinking=agent_kwargs["use_thinking"],
             flash_mode=flash_mode,
         )
         if corrected and claim_hits:
