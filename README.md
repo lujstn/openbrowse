@@ -110,8 +110,8 @@ OpenAI and Anthropic models are generally at their best at the opposite ends of 
 
 <summary>See all supported models</summary>
 
-> - OpenAI: `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`
-> - Anthropic: `claude-mythos-5`, `claude-fable-5.1`, `claude-fable-5`, `claude-opus-5.5`, `claude-opus-5`, `claude-sonnet-5`, `claude-opus-4.8`, `claude-opus-4.8[1m]`, `claude-opus-4.7`, `claude-opus-4.7[1m]`, `claude-opus-4.6`, `claude-opus-4.6[1m]`, `claude-sonnet-4.6`, `claude-sonnet-4.6[1m]`
+> - OpenAI: `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`
+> - Anthropic: `claude-mythos-5.2`, `claude-mythos-5.1`, `claude-mythos-5`, `claude-fable-5.2`, `claude-fable-5.1`, `claude-fable-5`, `claude-opus-5.6`, `claude-opus-5.5`, `claude-opus-5`, `claude-sonnet-5.6`, `claude-sonnet-5.5`, `claude-sonnet-5`, `claude-haiku-5.5`, `claude-opus-4.8`, `claude-opus-4.8[1m]`, `claude-opus-4.7`, `claude-opus-4.7[1m]`, `claude-opus-4.6`, `claude-opus-4.6[1m]`, `claude-sonnet-4.6`, `claude-sonnet-4.6[1m]`
 > - Google: ⚠️ Coming soon
 
 </details>

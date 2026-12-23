@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 _MTOK = 1_000_000
 _OPENAI_LONG_THRESHOLD = 272_000
+_HAIKU_LONG_THRESHOLD = 100_000
 
 
 @dataclass(frozen=True)
@@ -50,16 +51,52 @@ def _p(inp: float, cache_read: float, cw5m: float, cw1h: float, out: float) -> P
 
 
 _PRICING: dict[str, ModelPricing] = {
+    "claude-fable-5-2": ModelPricing(_p(8, 0.2, 10, 16, 40)),
     "claude-fable-5-1": ModelPricing(_p(10, 0.25, 12.5, 20, 50)),
     "claude-fable-5": ModelPricing(_p(10, 1, 12.5, 20, 50)),
+    "claude-mythos-5-2": ModelPricing(_p(8, 0.2, 10, 16, 40)),
+    "claude-mythos-5-1": ModelPricing(_p(10, 0.25, 12.5, 20, 50)),
     "claude-mythos-5": ModelPricing(_p(10, 1, 12.5, 20, 50)),
+    "claude-opus-5-6": ModelPricing(_p(4, 0.2, 5, 8, 20)),
     "claude-opus-5-5": ModelPricing(_p(4, 0.2, 5, 8, 20)),
     "claude-opus-5": ModelPricing(_p(5, 0.5, 6.25, 10, 25)),
     "claude-opus-4-8": ModelPricing(_p(5, 0.5, 6.25, 10, 25)),
     "claude-opus-4-7": ModelPricing(_p(5, 0.5, 6.25, 10, 25)),
     "claude-opus-4-6": ModelPricing(_p(5, 0.5, 6.25, 10, 25)),
+    "claude-sonnet-5-6": ModelPricing(_p(2, 0.1, 2.5, 4, 10)),
+    "claude-sonnet-5-5": ModelPricing(_p(2, 0.1, 2.5, 4, 10)),
     "claude-sonnet-5": ModelPricing(_p(2, 0.2, 2.5, 4, 10)),
     "claude-sonnet-4-6": ModelPricing(_p(3, 0.3, 3.75, 6, 15)),
+    "claude-haiku-5-5": ModelPricing(
+        standard=_p(0.1, 0.01, 0.125, 0.2, 0.5),
+        long=_p(0.5, 0.05, 0.625, 1, 2.5),
+        long_threshold=_HAIKU_LONG_THRESHOLD,
+    ),
+    "gpt-6.3-astra": ModelPricing(
+        standard=_p(8, 0.4, 10, 0, 40),
+        long=_p(16, 0.8, 20, 0, 60),
+        long_threshold=_OPENAI_LONG_THRESHOLD,
+    ),
+    "gpt-6.2-astra": ModelPricing(
+        standard=_p(8, 0.4, 10, 0, 40),
+        long=_p(16, 0.8, 20, 0, 60),
+        long_threshold=_OPENAI_LONG_THRESHOLD,
+    ),
+    "gpt-6.2-sol": ModelPricing(
+        standard=_p(2, 0.1, 2.5, 0, 10),
+        long=_p(4, 0.2, 5, 0, 15),
+        long_threshold=_OPENAI_LONG_THRESHOLD,
+    ),
+    "gpt-6.1-sol": ModelPricing(
+        standard=_p(2, 0.1, 2.5, 0, 10),
+        long=_p(4, 0.2, 5, 0, 15),
+        long_threshold=_OPENAI_LONG_THRESHOLD,
+    ),
+    "gpt-6.1-terra": ModelPricing(
+        standard=_p(1, 0.05, 1.25, 0, 5),
+        long=_p(2, 0.1, 2.5, 0, 7.5),
+        long_threshold=_OPENAI_LONG_THRESHOLD,
+    ),
     "gpt-6-astra": ModelPricing(
         standard=_p(10, 1, 12.5, 0, 50),
         long=_p(20, 2, 25, 0, 75),
@@ -118,10 +155,13 @@ def usage_cost(model_id: str, usage: Any) -> float:
     multiplier = usage.pricing_multiplier or 1.0
 
     price = pricing.standard
+    # @nonobvious(forced-by): OpenAI's prompt count includes cache writes and
+    # Anthropic's leaves them out, but both bill the long tier on the full prompt.
+    billed_prompt = prompt_tokens if _is_openai(model_id) else prompt_tokens + cache_write
     if (
         pricing.long is not None
         and pricing.long_threshold is not None
-        and prompt_tokens > pricing.long_threshold
+        and billed_prompt > pricing.long_threshold
     ):
         price = pricing.long
 

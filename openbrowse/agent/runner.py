@@ -1512,11 +1512,18 @@ class _RepairingChatAnthropic(ChatAnthropic):
 
 
 _ANTHROPIC_MODELS: tuple[str, ...] = (
+    "claude-fable-5-2",
     "claude-fable-5-1",
     "claude-fable-5",
+    "claude-mythos-5-2",
+    "claude-mythos-5-1",
     "claude-mythos-5",
+    "claude-haiku-5-5",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-sonnet-4-6",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-opus-4-8",
@@ -1536,10 +1543,16 @@ class _ServedUsage(ChatInvokeUsage):
 # each with its nearest neighbours in order; the first one the API permits as a
 # fallback target for that model is the one a declined step is retried on.
 _FALLBACK_NEIGHBOURS: dict[str, tuple[str, ...]] = {
+    "claude-fable-5-2": (
+        "claude-fable-5-1", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"
+    ),
     "claude-fable-5-1": ("claude-fable-5", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"),
     "claude-fable-5": ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"),
+    "claude-opus-5-6": ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"),
     "claude-opus-5-5": ("claude-opus-5", "claude-opus-4-8"),
     "claude-opus-5": ("claude-opus-4-8",),
+    "claude-sonnet-5-6": ("claude-sonnet-5-5", "claude-sonnet-5"),
+    "claude-sonnet-5-5": ("claude-sonnet-5",),
 }
 
 _FALLBACK_BETA = "server-side-fallback-2026-06-01"
@@ -1576,6 +1589,11 @@ async def _allowed_fallbacks(client: Any, model_id: str) -> tuple[str, ...]:
 
 
 _OPENAI_MODELS: tuple[str, ...] = (
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
     "gpt-6-astra",
     "gpt-6-sol",
     "gpt-6-luna",
@@ -1662,19 +1680,32 @@ class ModelReasoning:
 # @nonobvious(must-hold): rows mirror the live APIs as probed 2026-08-16:
 # Fable/Mythos 400 on a disabled config; the Responses endpoint accepts "none"
 # through "max" (chat.completions rejects "max"). Re-probe before editing.
-# Opus 5.5 and GPT-6 Astra rows follow their launch docs (2026-09-23): neither
-# accepts a disabled config, and Opus 5.5 defaults to medium, not high.
+# The Claude 5.5 and later rows and every GPT-6 row were checked the same way on
+# 2026-12-23, except Mythos 5.1 and 5.2, which follow their docs because only
+# verified organisations can call them.
 _MODEL_REASONING: dict[str, ModelReasoning] = {
+    "claude-sonnet-5-6": ModelReasoning(_FULL_LADDER, "medium", False, "adaptive"),
+    "claude-sonnet-5-5": ModelReasoning(_FULL_LADDER, "high", False, "adaptive"),
     "claude-sonnet-5": ModelReasoning(_FULL_LADDER, "high", True, "adaptive"),
+    "claude-haiku-5-5": ModelReasoning(_FULL_LADDER, "medium", True, "adaptive"),
+    "claude-opus-5-6": ModelReasoning(_FULL_LADDER, "medium", False, "adaptive"),
     "claude-opus-5-5": ModelReasoning(_FULL_LADDER, "medium", False, "adaptive"),
     "claude-opus-5": ModelReasoning(_FULL_LADDER, "high", True, "adaptive"),
+    "claude-fable-5-2": ModelReasoning(_FULL_LADDER, "high", False, "adaptive"),
     "claude-fable-5-1": ModelReasoning(_FULL_LADDER, "high", False, "adaptive"),
     "claude-fable-5": ModelReasoning(_FULL_LADDER, "high", False, "adaptive"),
+    "claude-mythos-5-2": ModelReasoning(_FULL_LADDER, "high", False, "adaptive"),
+    "claude-mythos-5-1": ModelReasoning(_FULL_LADDER, "high", False, "adaptive"),
     "claude-mythos-5": ModelReasoning(_FULL_LADDER, "high", False, "adaptive"),
     "claude-opus-4-8": ModelReasoning(_FULL_LADDER, "none", True, "adaptive"),
     "claude-opus-4-7": ModelReasoning(("low", "medium", "high"), "none", True, "budget"),
     "claude-opus-4-6": ModelReasoning(("low", "medium", "high"), "none", True, "budget"),
     "claude-sonnet-4-6": ModelReasoning(("low", "medium", "high"), "none", True, "budget"),
+    "gpt-6.3-astra": ModelReasoning(_FULL_LADDER, "medium", False, "openai-responses"),
+    "gpt-6.2-astra": ModelReasoning(_FULL_LADDER, "medium", False, "openai-responses"),
+    "gpt-6.2-sol": ModelReasoning(_FULL_LADDER, "medium", False, "openai-responses"),
+    "gpt-6.1-sol": ModelReasoning(_FULL_LADDER, "medium", False, "openai-responses"),
+    "gpt-6.1-terra": ModelReasoning(_FULL_LADDER, "medium", True, "openai-responses"),
     "gpt-6-astra": ModelReasoning(_FULL_LADDER, "medium", False, "openai-responses"),
     "gpt-6-sol": ModelReasoning(_FULL_LADDER, "medium", True, "openai-responses"),
     "gpt-6-luna": ModelReasoning(_FULL_LADDER, "medium", True, "openai-responses"),

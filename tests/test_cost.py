@@ -110,6 +110,11 @@ def test_opus_5_5_cache_reads_at_a_twentieth_of_input():
 
 def test_gpt6_short_and_long_context_tiers():
     rates = {
+        "gpt-6.3-astra": ((8, 0.4, 10, 40), (16, 0.8, 20, 60)),
+        "gpt-6.2-astra": ((8, 0.4, 10, 40), (16, 0.8, 20, 60)),
+        "gpt-6.2-sol": ((2, 0.1, 2.5, 10), (4, 0.2, 5, 15)),
+        "gpt-6.1-sol": ((2, 0.1, 2.5, 10), (4, 0.2, 5, 15)),
+        "gpt-6.1-terra": ((1, 0.05, 1.25, 5), (2, 0.1, 2.5, 7.5)),
         "gpt-6-astra": ((10, 1, 12.5, 50), (20, 2, 25, 75)),
         "gpt-6-sol": ((2, 0.2, 2.5, 10), (4, 0.4, 5, 15)),
         "gpt-6-luna": ((0.1, 0.01, 0.125, 0.5), (0.2, 0.02, 0.25, 0.75)),
@@ -126,6 +131,46 @@ def test_gpt6_short_and_long_context_tiers():
                 (prompt - 15_000) * inp + 10_000 * cached + 5_000 * write + 1_000 * out
             ) / 1_000_000
             assert round(cost.usage_cost(model, u), 10) == round(expected, 10), (model, prompt)
+
+
+def test_newer_claude_rates():
+    rates = {
+        "claude-fable-5-2": (8, 0.2, 10, 16, 40),
+        "claude-mythos-5-2": (8, 0.2, 10, 16, 40),
+        "claude-mythos-5-1": (10, 0.25, 12.5, 20, 50),
+        "claude-opus-5-6": (4, 0.2, 5, 8, 20),
+        "claude-sonnet-5-6": (2, 0.1, 2.5, 4, 10),
+        "claude-sonnet-5-5": (2, 0.1, 2.5, 4, 10),
+        "claude-haiku-5-5": (0.1, 0.01, 0.125, 0.2, 0.5),
+    }
+    for model, (inp, read, write_5m, write_1h, out) in rates.items():
+        u = _usage(
+            prompt_tokens=1000,
+            prompt_cached_tokens=400,
+            prompt_cache_creation_5m_tokens=100,
+            prompt_cache_creation_1h_tokens=50,
+            prompt_cache_creation_tokens=150,
+            completion_tokens=200,
+        )
+        expected = (
+            600 * inp + 400 * read + 100 * write_5m + 50 * write_1h + 200 * out
+        ) / 1_000_000
+        assert round(cost.usage_cost(model, u), 12) == round(expected, 12), model
+
+
+def test_haiku_5_5_long_tier_counts_cache_writes_towards_the_threshold():
+    at_limit = _usage(
+        prompt_tokens=90_000, prompt_cache_creation_tokens=10_000, completion_tokens=1_000
+    )
+    over = _usage(
+        prompt_tokens=90_000, prompt_cache_creation_tokens=10_001, completion_tokens=1_000
+    )
+    assert round(cost.usage_cost("claude-haiku-5-5", at_limit), 10) == round(
+        (90_000 * 0.1 + 10_000 * 0.125 + 1_000 * 0.5) / 1_000_000, 10
+    )
+    assert round(cost.usage_cost("claude-haiku-5-5", over), 10) == round(
+        (90_000 * 0.5 + 10_001 * 0.625 + 1_000 * 2.5) / 1_000_000, 10
+    )
 
 
 def test_fable_5_1_cache_reads_at_a_fortieth_of_input():

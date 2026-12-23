@@ -179,6 +179,16 @@ def test_build_llm_openai_reasoning_effort(monkeypatch):
     assert llm.reasoning_effort == "medium"
 
 
+_ALWAYS_THINKING_CLAUDE = (
+    "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
+    "claude-mythos-5-2", "claude-mythos-5-1", "claude-mythos-5",
+    "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5",
+)
+_ALWAYS_REASONING_GPT = (
+    "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra"
+)
+
+
 def test_resolve_fable_and_mythos():
     assert _resolve_model("claude-fable-5") == ("anthropic", "claude-fable-5")
     assert _resolve_model("claude-mythos-5") == ("anthropic", "claude-mythos-5")
@@ -199,7 +209,7 @@ def test_build_llm_always_thinking_models_reject_none(monkeypatch):
 def test_always_thinking_models_are_registered():
     import openbrowse.agent.runner as runner
 
-    for model in ("claude-fable-5-1", "claude-fable-5", "claude-mythos-5", "claude-opus-5-5"):
+    for model in _ALWAYS_THINKING_CLAUDE:
         assert model in runner._ANTHROPIC_MODELS
         spec = runner._MODEL_REASONING[model]
         assert spec.can_disable is False
@@ -230,13 +240,11 @@ def test_validate_effort_semantics():
     ):
         with pytest.raises(ValueError, match="not a valid reasoning effort"):
             validate_effort(model, bad)
-    for model in (
-        "claude-fable-5-1", "claude-fable-5", "claude-mythos-5", "claude-opus-5-5", "gpt-6-astra"
-    ):
+    for model in (*_ALWAYS_THINKING_CLAUDE, *_ALWAYS_REASONING_GPT):
         with pytest.raises(ValueError, match="reasoning cannot be disabled"):
             validate_effort(model, "none")
-    assert validate_effort("gpt-6-sol", "none") == "none"
-    assert validate_effort("gpt-6-luna", "none") == "none"
+    for model in ("gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "claude-haiku-5-5"):
+        assert validate_effort(model, "none") == "none"
 
 
 def test_canonical_stored_effort_maps_legacy_off():
@@ -275,7 +283,11 @@ def test_resolve_default_effort_per_generation():
     assert resolve_default_effort("gpt-5.6-terra") == "medium"
     assert resolve_default_effort("gpt-5.6-sol") == "medium"
     assert resolve_default_effort("claude-opus-5-5") == "medium"
-    for model in ("gpt-6-astra", "gpt-6-sol", "gpt-6-luna"):
+    for model in ("claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"):
+        assert resolve_default_effort(model) == "medium"
+    for model in ("claude-sonnet-5-5", "claude-fable-5-2"):
+        assert resolve_default_effort(model) == "high"
+    for model in (*_ALWAYS_REASONING_GPT, "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"):
         assert resolve_default_effort(model) == "medium"
 
 
@@ -299,7 +311,7 @@ def test_build_llm_wire_shapes(monkeypatch):
         _, _, llm = runner._build_llm(model, "default")
         assert getattr(llm, "thinking", None) is None
         assert getattr(llm, "output_config", None) is None
-    for model in ("claude-fable-5-1", "claude-fable-5", "claude-mythos-5", "claude-opus-5-5"):
+    for model in _ALWAYS_THINKING_CLAUDE:
         _, _, llm = runner._build_llm(model, "default")
         assert llm.thinking == {"type": "adaptive"}
         assert getattr(llm, "output_config", None) is None
@@ -380,35 +392,53 @@ def test_resolve_new_generation_models():
     assert _resolve_model("gpt-6-astra") == ("openai", "gpt-6-astra")
     assert _resolve_model("gpt-6-sol") == ("openai", "gpt-6-sol")
     assert _resolve_model("gpt-6-luna") == ("openai", "gpt-6-luna")
+    for asked in ("gpt-6.1-terra", "gpt-6-1-terra"):
+        assert _resolve_model(asked) == ("openai", "gpt-6.1-terra")
+    for asked in ("claude-haiku-5.5", "claude-haiku-5-5"):
+        assert _resolve_model(asked) == ("anthropic", "claude-haiku-5-5")
 
 
-def test_opus_5_5_never_forces_tool_choice(monkeypatch):
-    """Opus 5.5 answers a forced tool_choice with a 400, and browser-use forces
-    one for structured output whenever no thinking config is set, so every
-    effort, the unset one included, must reach the wire as auto tool choice."""
+def test_always_thinking_claude_models_never_force_tool_choice(monkeypatch):
+    """From Opus 5.5 on, these answer a forced tool_choice with a 400, and
+    browser-use forces one for structured output whenever no thinking config is
+    set, so every effort, the unset one included, must reach the wire as auto."""
     import openbrowse.agent.runner as runner
 
     monkeypatch.setattr(runner, "settings", _fake_settings(anthropic="sk-ant-x"))
-    for effort in ("default", "low", "medium", "high", "xhigh", "max"):
-        _, _, llm = runner._build_llm("claude-opus-5-5", effort)
-        assert llm._requires_auto_tool_choice(), effort
-        assert llm.thinking["type"] == "adaptive", effort
-    with pytest.raises(ValueError, match="reasoning cannot be disabled"):
-        runner._build_llm("claude-opus-5-5", "none")
-    _, _, llm = runner._build_llm("claude-opus-5-5", "medium")
-    assert llm.thinking == {"type": "adaptive", "display": "summarized"}
+    for model in _ALWAYS_THINKING_CLAUDE:
+        for effort in ("default", "low", "medium", "high", "xhigh", "max"):
+            _, _, llm = runner._build_llm(model, effort)
+            assert llm._requires_auto_tool_choice(), (model, effort)
+            assert llm.thinking["type"] == "adaptive", (model, effort)
+        with pytest.raises(ValueError, match="reasoning cannot be disabled"):
+            runner._build_llm(model, "none")
+        _, _, llm = runner._build_llm(model, "medium")
+        assert llm.thinking == {"type": "adaptive", "display": "summarized"}
+        assert llm.output_config == {"effort": "medium"}
+
+
+def test_haiku_5_5_wire_shapes(monkeypatch):
+    import openbrowse.agent.runner as runner
+
+    monkeypatch.setattr(runner, "settings", _fake_settings(anthropic="sk-ant-x"))
+    _, _, llm = runner._build_llm("claude-haiku-5-5", "none")
+    assert llm.thinking == {"type": "disabled"}
+    assert getattr(llm, "output_config", None) is None
+    _, _, llm = runner._build_llm("claude-haiku-5-5", runner.effort_when_unset("claude-haiku-5-5"))
     assert llm.output_config == {"effort": "medium"}
+    assert llm._requires_auto_tool_choice()
 
 
 def test_gpt6_wire_shapes(monkeypatch):
     import openbrowse.agent.runner as runner
 
     monkeypatch.setattr(runner, "settings", _fake_settings(openai="sk-x"))
-    with pytest.raises(ValueError, match="reasoning cannot be disabled"):
-        runner._build_llm("gpt-6-astra", "none")
-    _, _, llm = runner._build_llm("gpt-6-astra", "low")
-    assert llm.reasoning_effort == "low"
-    for model in ("gpt-6-sol", "gpt-6-luna"):
+    for model in _ALWAYS_REASONING_GPT:
+        with pytest.raises(ValueError, match="reasoning cannot be disabled"):
+            runner._build_llm(model, "none")
+        _, _, llm = runner._build_llm(model, "low")
+        assert llm.reasoning_effort == "low"
+    for model in ("gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"):
         provider, model_id, llm = runner._build_llm(model, "none")
         assert (provider, model_id) == ("openai", model)
         assert llm.reasoning_effort == "none"
@@ -493,6 +523,21 @@ def test_refusal_fallback_skips_neighbours_the_api_does_not_permit(monkeypatch):
     )
     asyncio.run(llm._arm_fallbacks())
     assert llm.fallbacks == [{"model": "claude-opus-5"}]
+
+
+@pytest.mark.parametrize(
+    ("model", "allowed", "target"),
+    [
+        ("claude-opus-5-6", ("claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"), "claude-opus-5-5"),
+        ("claude-fable-5-2", ("claude-fable-5-1", "claude-opus-4-8", "claude-opus-5"), "claude-fable-5-1"),
+        ("claude-sonnet-5-6", ("claude-sonnet-5", "claude-sonnet-5-5"), "claude-sonnet-5-5"),
+        ("claude-sonnet-5-5", ("claude-sonnet-5",), "claude-sonnet-5"),
+    ],
+)
+def test_refusal_fallback_for_each_newer_model(monkeypatch, model, allowed, target):
+    _, llm, _ = _fallback_llm(monkeypatch, model=model, allowed=allowed)
+    asyncio.run(llm._arm_fallbacks())
+    assert llm.fallbacks == [{"model": target}]
 
 
 def test_refusal_fallback_off_when_nothing_is_permitted(monkeypatch):
